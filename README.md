@@ -11,7 +11,7 @@
 - **双模式分页** — offset 分页（后台）+ cursor 分页（API 服务）
 - **JWT 认证** — token 编解码、业务上下文注入
 - **服务间调用** — 带 JWT + 重试 + tracing 的 HTTP 客户端
-- **Cron 任务框架** — 事务、Recovery、重试策略一体化
+- **Cron 任务框架** — 秒级调度、事务、管道消费、成功回调和批量重试
 - **WebSocket REST Proxy** — 通过 WS 通道派发内部 REST 请求
 - **可观测性** — Prometheus metrics + OpenTelemetry tracing
 - **工具集** — snowflake / LRU / backoff / 钉钉告警
@@ -160,6 +160,72 @@ vanilla.RouterWithOptions(engine, &account.Corp{}, vanilla.HandlerOptions{
 **旧入口 `Router()`、`CreateHandler()` 和零值 Options 保持即时输出行为；仅升级依赖不会启用修复。**
 `DisableTx()` 返回 true 的请求也保持即时输出。该能力按 minor 版本发布，
 未修改 `RestResourceInterface` 等关键接口。
+
+## 定时任务
+
+在应用完成依赖初始化后创建调度器。六段表达式依次表示秒、分、时、日、月、星期，默认按进程所在时区执行。下面的示例每 30 秒检查数据库连接，调用方通过取消 `ctx` 通知调度进程退出。
+
+```go
+type pingTask struct{ cron.Task }
+
+func (*pingTask) IsEnableTx() bool { return false }
+
+func (*pingTask) Run(tc *cron.TaskContext) error {
+    pool, err := tc.DB().DB()
+    if err != nil {
+        return err
+    }
+    return pool.PingContext(tc.Context())
+}
+
+func runCron(ctx context.Context) error {
+    s := cron.NewScheduler(cron.Options{SkipIfStillRunning: true})
+    s.RegisterTask(&pingTask{Task: cron.NewTask("db_ping")}, "*/30 * * * * *")
+    if err := s.Start(); err != nil {
+        return err
+    }
+    defer s.Stop()
+    <-ctx.Done()
+    return nil
+}
+```
+
+- `RegisterTask` 和 `RegisterFunc` 默认启用事务。需要传递事务的业务入口使用 `Run` 收到的 `tc.Context()`。无参函数不会自动获得这个上下文。
+- `Options.ContextCallback` 为每次调用注入项目数据。可以通过 `cron.TaskName(ctx)` 读取任务名。`FinishCallback` 在任务成功且已提交后运行，使用不带已结束事务的上下文。
+- 同名注册以最后一次为准。调试时可对注册返回值调用 `OnlyRun()`。注册、选定任务和回调设置在下次启动生效。`SkipIfStillRunning` 仅在当前调度器内跳过重叠触发，多副本部署仍需业务幂等或分布式锁。
+- 包级 `RegisterTask`、`RegisterFunc`、`RegisterPipeTask`、`SetCronTaskCallback` 和 `StartCronTasks` / `StopCronTasks` 使用默认调度器。需要在启动失败时返回错误的程序使用上面的实例入口。
+
+### 管道消费
+
+```go
+type queueTask struct{ cron.Pipe }
+
+func (*queueTask) IsEnableTx() bool { return false }
+
+func (q *queueTask) Run(tc *cron.TaskContext) error {
+    return q.AddData(time.Now().UTC())
+}
+
+func (*queueTask) RunConsumer(data any, tc *cron.TaskContext) {
+    log.Printf("%s received %v", cron.TaskName(tc.Context()), data)
+}
+
+func registerQueue(s *cron.Scheduler) {
+    q := &queueTask{Pipe: cron.NewPipe(20)}
+    q.Task = cron.NewTask("queue")
+    s.RegisterPipeTask(q, "*/5 * * * * *")
+}
+```
+
+`AddData` 满时立即返回 `cron.ErrChannelFull`。消费者默认数量为容量的十分之一向上取整，可覆盖 `GetConsumerCount()`；覆盖 `EnableParallel()` 返回 false 可串行消费。自定义通道实现需提供 `Data() <-chan any` 供调度器监听停止信号。
+
+队列只保存在内存中，消费者可在生产者返回前处理数据。只投递已提交的数据，逐条写入时由消费者自行开启事务。关闭时先停止触发，等待在途任务返回，再排空队列。由任务外部调用 `Stop()`，给阻塞操作设置超时。
+
+### 重试
+
+固定间隔使用 `WithRetry`。迁移旧项目的 `StartRetryTask` 时，在关闭自动事务的扫描任务里调用 `cron.RunRetryTasks(tc.Context(), 2*time.Minute, params)`，并将错误返回给调度器。`params` 是 `cron.RetryTaskParam` 值，设置 `GetDatas`、`DoAction` 和并发数 `Workers`（默认 1）。函数会等待整批处理结束。
+
+每条数据先调用一次可选的 `BeforeAction`，领取失败即跳过。动作从第 1 次开始计数，失败按指数退避重试，零时长只尝试一次。取消上下文会打断等待。成功、最终失败分别调用 `AfterActionSuccess`、`AfterActionFail`。动作 panic 时还可用 `RecordFailByPanic` 记录异常。仅对幂等动作使用自动重试。
 
 ## Filter 查询协议
 

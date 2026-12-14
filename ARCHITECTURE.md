@@ -21,7 +21,7 @@ carina/
 ├── lock/         分布式锁：ILock 接口 + RedisLock(redsync) + DummyLock
 ├── auth/         JWT 编解码（Claims: userId/authUserId/tokenType）
 ├── config/       env-only 加载器（godotenv + viper BindEnv）+ Base 通用配置基座
-├── cron/         robfig/cron 封装：事务、Recovery、重试策略
+├── cron/         robfig/cron 封装、事务、管道消费者和批量重试
 ├── client/       服务间调用：JWT 透传 + 重试 + tracing
 ├── ws/           WebSocket REST Proxy：WS 通道派发内部 REST 请求
 ├── tracing/      OpenTelemetry 初始化（OTLP HTTP exporter）
@@ -37,7 +37,7 @@ carina/
 
 ```
 middleware → vanilla → {db, lock, metrics, auth}
-cron       → {db, client, tracing, metrics}
+cron       → {db, tracing, backoff}
 ws         → {vanilla（经 engine 内部派发）, metrics}
 client     → {auth, tracing, metrics, backoff}
 其余包（config/cache/lock/auth/tracing/metrics/snowflake/notify/lru/backoff/machine）
@@ -92,6 +92,14 @@ func (r *RepositoryBase) DB() *gorm.DB {
 ```
 
 裸路由/独立场景使用 `db.WithTransaction(ctx, fn)`。
+
+## 定时任务生命周期
+
+应用按部署模式装配任务。[调度器](cron/scheduler.go) 在启动时统一校验选中的任务，校验通过后才创建消费者并启动秒级时钟。注册表由实例持有，包级入口共用同一个默认实例。重复启动和停止幂等，停止时等待在途任务和队列排空，保留注册信息以便重新启动。
+
+每次执行独立创建追踪跨度和业务上下文。生产者和普通任务根据 `IsEnableTx()` 使用 `db.WithTransaction`，错误和 panic 触发回滚，提交失败不执行成功回调。管道每条消息使用独立上下文，消费者异常只影响当前消息。业务身份、事件容器和提交后的通知分别由项目通过 `ContextCallback` 与 `FinishCallback` 接入。
+
+进程内队列不具备持久化或跨进程互斥能力。多副本去重、补偿、重试幂等和任务超时由项目定义。接入示例见 [README](README.md#定时任务)。
 
 ## 并发安全
 

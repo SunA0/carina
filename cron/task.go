@@ -1,8 +1,8 @@
 package cron
 
 import (
+	"fmt"
 	"math"
-	"sync"
 )
 
 // PipeInterface 管道任务接口
@@ -22,7 +22,6 @@ type Pipe struct {
 	Task
 	ch    chan interface{}
 	chCap int
-	mu    sync.Mutex
 }
 
 // NewPipe 创建管道，chCap 为 channel 容量
@@ -61,4 +60,55 @@ func (p *Pipe) GetConsumerCount() int {
 // EnableParallel 是否并行消费，默认 true
 func (p *Pipe) EnableParallel() bool {
 	return true
+}
+
+// Data 返回只读通道，供调度器在等待数据时同时监听停止信号。
+func (p *Pipe) Data() <-chan any { return p.ch }
+
+func (opts Options) consumer(pipe PipeInterface, stop <-chan struct{}) (func(), int, error) {
+	// 保留 PipeInterface 兼容性。单独阻塞在 GetData 上无法在停机时唤醒。
+	source, ok := pipe.(interface{ Data() <-chan any })
+	if !ok {
+		return nil, 0, fmt.Errorf("embed cron.Pipe or implement Data() <-chan any")
+	}
+	ch := source.Data()
+	count := 1
+	if pipe.EnableParallel() {
+		count = pipe.GetConsumerCount()
+	}
+	if ch == nil || count <= 0 {
+		return nil, 0, fmt.Errorf("missing pipe channel or invalid consumer count %d", count)
+	}
+	consume := func(data any) {
+		if data != nil {
+			opts.execute(pipe, true, func(tc *TaskContext) error {
+				pipe.RunConsumer(data, tc)
+				return nil
+			})
+		}
+	}
+	return func() {
+		for {
+			select {
+			case data, ok := <-ch:
+				if !ok {
+					return
+				}
+				consume(data)
+			case <-stop:
+				// 生产者均已退出，只排空队列，不关闭业务持有的通道，以便下次启动。
+				for {
+					select {
+					case data, ok := <-ch:
+						if !ok {
+							return
+						}
+						consume(data)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}, count, nil
 }
